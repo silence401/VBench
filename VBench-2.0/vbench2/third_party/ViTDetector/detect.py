@@ -21,7 +21,10 @@ from vbench2.third_party.ViTDetector.models import build_model
 from torch.nn.parallel import DataParallel
 import math
 from torchvision import datasets, transforms
-from timm.data.transforms import _pil_interp
+try:
+    from timm.data.transforms import _pil_interp
+except ImportError:
+    from timm.data.transforms import str_to_pil_interp as _pil_interp
 from collections import defaultdict
 from typing import List, Dict
  
@@ -191,33 +194,48 @@ class Analyzer:
         frame_results = []
         total_abnormal = 0
         total_people = 0
-        
+        # Per-category counters: {cat: {"abnormal": int, "total": int}}
+        per_cat_stats = {cat: {"abnormal": 0, "total": 0} for cat in ['human', 'face', 'hand']}
+
         # frame level results
         frame_detections = defaultdict(list)
         for d in detection_results:
             frame_detections[d['frame_index']].append(d)
-        
+
         for frame_idx in tqdm(range(int(cap.get(cv2.CAP_PROP_FRAME_COUNT))), desc="Processing frames", disable=True):
             ret, frame = cap.read()
             if not ret:
                 break
-            
+
             # for cropping
             self.frame_cache[frame_idx] = frame
-            
+
             frame_result = self.process_frame(frame_idx, frame_detections.get(frame_idx, []))
             frame_results.append(frame_result)
-            
+
             if frame_result['person_count'] > 0:
                 total_abnormal += frame_result['abnormal_count']
                 total_people += frame_result['person_count']
-        
+
+            # Accumulate per-category stats
+            for cat in ['human', 'face', 'hand']:
+                per_cat_stats[cat]['abnormal'] += frame_result.get('per_cat_abnormal', {}).get(cat, 0)
+                per_cat_stats[cat]['total'] += frame_result.get('per_cat_total', {}).get(cat, 0)
+
         cap.release()
         del self.frame_cache
-        
+
         final_score = total_abnormal / total_people if total_people > 0 else 0.0
+        per_cat_scores = {}
+        for cat, stats in per_cat_stats.items():
+            if stats['total'] > 0:
+                per_cat_scores[cat] = 1.0 - stats['abnormal'] / stats['total']
+            else:
+                per_cat_scores[cat] = -1.0  # no detections for this category
         return {
             'video_results': 1 - final_score,
+            'per_category_scores': per_cat_scores,
+            'per_category_stats': per_cat_stats,
             'frame_results': frame_results
         }
 
@@ -265,32 +283,34 @@ class Analyzer:
         
         # abnormal count
         abnormal_count = 0
+        per_cat_abnormal = {cat: 0 for cat in ['human', 'face', 'hand']}
+        per_cat_total = {cat: 0 for cat in ['human', 'face', 'hand']}
         person_results = []
         for person_id in person_data:
             scores = predictions.get(person_id, {})
-            # is_abnormal = any(np.argmax(scores.get(cat, [0.5, 0.5])) == 0 for cat in ['human', 'face', 'hand'])
-            
+
             is_abnormal = False
             for cat, cat_scores in scores.items():
                 for score, _ in cat_scores:
                     if cat in self.class_threshold:
+                        per_cat_total[cat] += 1
                         if score[0] > self.class_threshold[cat]:
+                            per_cat_abnormal[cat] += 1
                             is_abnormal = True
-                            break
-                if is_abnormal:
-                    break
-            
+
             person_results.append({
                 'person_id': person_id,
                 'abnormal': is_abnormal,
                 'scores': scores
             })
             abnormal_count += int(is_abnormal)
-        
+
         return {
             'frame': frame_idx,
             'person_count': len(person_data),
             'abnormal_count': abnormal_count,
+            'per_cat_abnormal': per_cat_abnormal,
+            'per_cat_total': per_cat_total,
             'persons': person_results
         }
 
@@ -400,6 +420,8 @@ def compute_abnormality(video_paths, device, submodules_dict, **kwargs):
         all_results.append({
             "video_path": video_path,
             'video_results': result['video_results'],
+            'per_category_scores': result.get('per_category_scores', {}),
+            'per_category_stats': result.get('per_category_stats', {}),
         })
 
     global_score = sum([x['video_results'] for x in all_results]) / len(all_results)
